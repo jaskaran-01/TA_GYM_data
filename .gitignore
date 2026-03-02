@@ -1,0 +1,103 @@
+
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+venv/
+ENV/
+env/
+.venv/
+venv.bak/
+env.bak/
+
+# Environment files
+.env
+.env.*.local
+
+# Pytest / coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.cache
+nosetests.xml
+coverage.xml
+
+# Type checkers
+.mypy_cache/
+.pyre/
+.pytype/
+
+# Logs and databases
+*.log
+*.sqlite3
+*.db
+*.sqlite
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDEs
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# System files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Model / data artifacts
+data/
+datasets/
+*.h5
+*.hdf5
+*.pt
+*.pth
+*.ckpt
+*.model
+models/
+outputs/
+checkpoints/
+logs/
+
+# Temporary files
+*.tmp
+*.swp
+*~
+
+# Node modules (if present)
+node_modules/
+
+# Coverage reports
+coverage/
+
+# Docker override
+docker-compose.override.yml
+
