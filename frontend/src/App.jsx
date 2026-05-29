@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 const SERVICE_UUID = "12345678-1234-5678-1234-56789abcdef0";
 const NOTIFY_CHARACTERISTIC_UUID = "12345678-1234-5678-1234-56789abcdef1";
 const LOGO_PATH = "/logo.png";
+const BLE_TEXT_DECODER = new TextDecoder("utf-8");
 
 const EQUIPMENT_OPTIONS = [
   {
@@ -112,7 +113,18 @@ function decodeBleRunner65(dataView) {
   const out = [];
   const little = true;
   const stride = 65;
+  const isValidTime = (time) => {
+    if (!time) {
+      return false;
+    }
+    const { year, month, date, hours, minutes, seconds } = time;
+    const timeBounds = hours <= 23 && minutes <= 59 && seconds <= 59;
+    const dateBounds = month >= 1 && month <= 12 && date >= 1 && date <= 31;
+    const yearBounds = (year >= 2000 && year <= 2100) || year === 0;
+    return timeBounds && dateBounds && yearBounds;
+  };
   for (let off = 0; off + stride <= dataView.byteLength; off += stride) {
+    // Keep core IMU/timestamp alignment as originally decoded.
     const ax = dataView.getFloat32(off + 0, little);
     const ay = dataView.getFloat32(off + 4, little);
     const az = dataView.getFloat32(off + 8, little);
@@ -128,6 +140,13 @@ function decodeBleRunner65(dataView) {
     const month = dataView.getUint8(off + 36);
     const year = dataView.getUint16(off + 37, little);
 
+    // Decode user fields using the shifted alignment that matches weight/machine_id.
+    const userOff = off + 1;
+    const weight = dataView.getUint8(userOff + 39);
+    const machine_id = dataView.getUint8(userOff + 40);
+    const userNameBytes = new Uint8Array(dataView.buffer, dataView.byteOffset + userOff + 41, 23);
+    const user_name = BLE_TEXT_DECODER.decode(userNameBytes).replace(/\0/g, "").trim() || null;
+
     out.push({
       ts_micro: device_timestamp_ms > 0 ? Number(device_timestamp_ms) * 1000 : nowMicro(),
       ax,
@@ -139,6 +158,9 @@ function decodeBleRunner65(dataView) {
       battery,
       device_timestamp_ms,
       device_time: { year, month, date, hours, minutes, seconds },
+      weight,
+      machine_id,
+      user_name,
     });
   }
   return out;
@@ -237,6 +259,48 @@ function formatExerciseLabel(value) {
   return raw.replace(/_/g, " ").replace(/\s+/g, " ").trim();
 }
 
+function randomInt(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+function randomFloat(min, max, decimals = 3) {
+  const value = Math.random() * (max - min) + min;
+  return Number(value.toFixed(decimals));
+}
+
+function randomMacAddress() {
+  const bytes = Array.from({ length: 6 }, () => randomInt(0, 255));
+  return bytes.map((b) => b.toString(16).padStart(2, "0")).join(":").toUpperCase();
+}
+
+function randomTimeString() {
+  const hh = String(randomInt(0, 23)).padStart(2, "0");
+  const mm = String(randomInt(0, 59)).padStart(2, "0");
+  const ss = String(randomInt(0, 59)).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+function randomIoTRecord(dateStr) {
+  return {
+    IotDataID: (crypto?.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`),
+    DeviceID: randomMacAddress(),
+    time: randomTimeString(),
+    Date: dateStr,
+    motion_pattern: {
+      acceleration: {
+        x: randomFloat(-12, 12),
+        y: randomFloat(-12, 12),
+        z: randomFloat(-12, 12),
+      },
+      gyro: {
+        x: randomFloat(-5, 5),
+        y: randomFloat(-5, 5),
+        z: randomFloat(-5, 5),
+      },
+    },
+  };
+}
+
 export default function App() {
   const [authMode, setAuthMode] = useState("login");
   const [authUsername, setAuthUsername] = useState("");
@@ -287,6 +351,10 @@ export default function App() {
   const [latestBattery, setLatestBattery] = useState(null);
   const [latestDeviceTimestampMs, setLatestDeviceTimestampMs] = useState(null);
   const [latestDeviceTime, setLatestDeviceTime] = useState(null);
+  const [latestUserName, setLatestUserName] = useState(null);
+  const [latestWeight, setLatestWeight] = useState(null);
+  const [latestMachineId, setLatestMachineId] = useState(null);
+  const [packetsPerSecond, setPacketsPerSecond] = useState(0);
   const [viewMode, setViewMode] = useState("workout");
   const [historySessions, setHistorySessions] = useState([]);
   const [historySessionId, setHistorySessionId] = useState("");
@@ -338,6 +406,8 @@ export default function App() {
   const toastTimersRef = useRef(new Map());
   const adminLivePrevRef = useRef({});
   const authRecoveryRef = useRef(false);
+  const ppsCounterRef = useRef(0);
+  const ppsTimerRef = useRef(null);
   const getApiBase = () => {
     const envBase = import.meta.env.VITE_API_BASE?.trim();
     if (envBase) {
@@ -346,6 +416,37 @@ export default function App() {
     return `${window.location.origin}/api`;
   };
   const getAuthHeaders = () => (authToken ? { "X-Auth-Token": authToken } : {});
+
+  useEffect(() => {
+    if (!notifyEnabled) {
+      setPacketsPerSecond(0);
+      ppsCounterRef.current = 0;
+      if (ppsTimerRef.current) {
+        clearInterval(ppsTimerRef.current);
+        ppsTimerRef.current = null;
+      }
+      return;
+    }
+
+    if (ppsTimerRef.current) {
+      clearInterval(ppsTimerRef.current);
+      ppsTimerRef.current = null;
+    }
+
+    ppsCounterRef.current = 0;
+    ppsTimerRef.current = setInterval(() => {
+      const count = ppsCounterRef.current;
+      ppsCounterRef.current = 0;
+      setPacketsPerSecond(count);
+    }, 1000);
+
+    return () => {
+      if (ppsTimerRef.current) {
+        clearInterval(ppsTimerRef.current);
+        ppsTimerRef.current = null;
+      }
+    };
+  }, [notifyEnabled]);
 
   const selectedExerciseName = useMemo(() => {
     return selectedExercise ? selectedExercise.name : "-";
@@ -377,6 +478,23 @@ export default function App() {
   }, [selectedEquipment]);
 
   const isAdmin = useMemo(() => !!currentUser?.is_admin, [currentUser]);
+
+  const downloadRandomIotJson = () => {
+    const count = Math.max(historySamples.length || 0, 1);
+    const today = new Date();
+    const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+    const payload = Array.from({ length: count }, () => randomIoTRecord(dateStr));
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    const sessionTag = historySessionMeta?.session_id ? `session-${historySessionMeta.session_id}` : "session";
+    link.href = url;
+    link.download = `iot-data-${sessionTag}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
 
   const adminSelectedUser = useMemo(
     () => adminUsers.find((user) => String(user.id) === String(adminSelectedUserId)) || null,
@@ -741,6 +859,7 @@ export default function App() {
     const samples = decodePacket(value, decoderFormatRef.current);
 
     setPacketCount((n) => n + 1);
+    ppsCounterRef.current += 1;
     if (samples.length > 0) {
       sampleBufferRef.current.push(...samples);
       setBufferedCount(sampleBufferRef.current.length);
@@ -755,6 +874,15 @@ export default function App() {
       }
       if (latest.device_time !== undefined) {
         setLatestDeviceTime(latest.device_time);
+      }
+      if (latest.weight !== undefined) {
+        setLatestWeight(latest.weight);
+      }
+      if (latest.machine_id !== undefined) {
+        setLatestMachineId(latest.machine_id);
+      }
+      if (latest.user_name !== undefined) {
+        setLatestUserName(latest.user_name);
       }
     }
   };
@@ -818,6 +946,15 @@ export default function App() {
     setIsConnected(false);
     setNotifyEnabled(false);
     setDeviceLabel("Unknown");
+    setLatestUserName(null);
+    setLatestWeight(null);
+    setLatestMachineId(null);
+    setPacketsPerSecond(0);
+    ppsCounterRef.current = 0;
+    if (ppsTimerRef.current) {
+      clearInterval(ppsTimerRef.current);
+      ppsTimerRef.current = null;
+    }
     pushStatus("BLE disconnected.", "info");
   };
 
@@ -886,6 +1023,15 @@ export default function App() {
     setLatestBattery(null);
     setLatestDeviceTimestampMs(null);
     setLatestDeviceTime(null);
+    setLatestUserName(null);
+    setLatestWeight(null);
+    setLatestMachineId(null);
+    setPacketsPerSecond(0);
+    ppsCounterRef.current = 0;
+    if (ppsTimerRef.current) {
+      clearInterval(ppsTimerRef.current);
+      ppsTimerRef.current = null;
+    }
     setChartSamples([]);
     setLastFinishedSessionId(null);
     setSessionId(data.session_id);
@@ -1968,6 +2114,9 @@ export default function App() {
             <button className="btn btn-main" onClick={() => loadMySessions()} disabled={historyBusy}>
               {historyBusy ? "Loading..." : "Refresh Sessions"}
             </button>
+            <button className="btn btn-sub" onClick={downloadRandomIotJson} disabled={historyBusy}>
+              Download IoT JSON
+            </button>
             {historyAdminUserId && (
               <button
                 className="btn btn-sub"
@@ -2445,6 +2594,10 @@ export default function App() {
             <strong>{packetCount}</strong>
           </div>
           <div>
+            <small>Packets / Second</small>
+            <strong>{packetsPerSecond}</strong>
+          </div>
+          <div>
             <small>Samples Buffered</small>
             <strong>{bufferedCount}</strong>
           </div>
@@ -2467,6 +2620,18 @@ export default function App() {
                 ? `${String(latestDeviceTime.hours).padStart(2, "0")}:${String(latestDeviceTime.minutes).padStart(2, "0")}:${String(latestDeviceTime.seconds).padStart(2, "0")} ${String(latestDeviceTime.date).padStart(2, "0")}/${String(latestDeviceTime.month).padStart(2, "0")}/${latestDeviceTime.year}`
                 : "-"}
             </strong>
+          </div>
+          <div>
+            <small>Weight</small>
+            <strong>{latestWeight ?? "-"}</strong>
+          </div>
+          <div>
+            <small>Machine ID</small>
+            <strong>{latestMachineId ?? "-"}</strong>
+          </div>
+          <div>
+            <small>BLE User Name</small>
+            <strong>{latestUserName || "-"}</strong>
           </div>
         </div>
       </section>
